@@ -16,9 +16,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from PIL import Image
 from pydantic import BaseModel
 
 from camel.configs import AnthropicConfig
+from camel.messages import BaseMessage
 from camel.models import AnthropicModel
 from camel.models.anthropic_model import (
     strip_trailing_whitespace_from_messages,
@@ -277,6 +279,92 @@ def test_convert_openai_to_anthropic_system_message_list_content():
     )
 
     assert system_msg == "You are helpful.\nBe concise."
+
+
+def test_convert_openai_to_anthropic_image_url_parts():
+    """OpenAI image_url parts become Anthropic image blocks.
+
+    The API rejects an ``image_url`` block, so an image message built by
+    ``BaseMessage.to_openai_user_message`` must not be passed through.
+    """
+    model = AnthropicModel(
+        ModelType.CLAUDE_HAIKU_4_5,
+        api_key="dummy_api_key",
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare these."},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,iVBORw0KGgo=",
+                        "detail": "auto",
+                    },
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/cat.jpg"},
+                },
+            ],
+        }
+    ]
+
+    _, anthropic_msgs = model._convert_openai_to_anthropic_messages(messages)
+
+    assert anthropic_msgs == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare these."},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo=",
+                    },
+                },
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "url",
+                        "url": "https://example.com/cat.jpg",
+                    },
+                },
+            ],
+        }
+    ]
+
+
+def test_image_message_request_uses_anthropic_image_block():
+    """An image user message reaches messages.create as an image block."""
+    client = MagicMock()
+    client.messages.create.return_value = SimpleNamespace(
+        id="msg_1",
+        model="claude-haiku-4-5",
+        content=[SimpleNamespace(type="text", text="A red square.")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+    )
+    model = AnthropicModel(
+        ModelType.CLAUDE_HAIKU_4_5,
+        model_config_dict={"max_tokens": 64},
+        api_key="dummy_api_key",
+        client=client,
+    )
+    message = BaseMessage.make_user_message(
+        "user", "What is this?", image_list=[Image.new("RGB", (4, 4), "red")]
+    ).to_openai_user_message()
+
+    model._run([message])
+
+    sent = client.messages.create.call_args.kwargs["messages"]
+    image_block = sent[0]["content"][1]
+    assert image_block["type"] == "image"
+    assert image_block["source"]["type"] == "base64"
+    assert image_block["source"]["media_type"] == "image/png"
 
 
 def test_convert_openai_to_anthropic_tool_calls():

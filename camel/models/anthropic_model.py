@@ -456,7 +456,12 @@ class AnthropicModel(BaseModelBackend):
                 elif isinstance(content, list):
                     # Handle multimodal content
                     anthropic_messages.append(
-                        MessageParam(role="user", content=content)
+                        MessageParam(
+                            role="user",
+                            content=self._convert_openai_content_parts(  # type: ignore[typeddict-item]
+                                content
+                            ),
+                        )
                     )
             elif role == "assistant":
                 # Convert assistant message
@@ -540,6 +545,56 @@ class AnthropicModel(BaseModelBackend):
                 )
 
         return system_message, anthropic_messages  # type: ignore[return-value]
+
+    @staticmethod
+    def _convert_openai_content_parts(content: List[Any]) -> List[Any]:
+        r"""Convert OpenAI user content parts to Anthropic content blocks.
+
+        OpenAI ``image_url`` parts (as produced by
+        :meth:`BaseMessage.to_openai_user_message`) are not a valid
+        Anthropic block type, so they are rewritten to ``image`` blocks: a
+        ``data:`` URL becomes a base64 source, any other URL a url source.
+        Bare strings become text blocks. Every other part is kept as-is.
+
+        Args:
+            content (List[Any]): Content parts in OpenAI format.
+
+        Returns:
+            List[Any]: Content blocks in Anthropic format.
+        """
+        blocks: List[Any] = []
+        for part in content:
+            if isinstance(part, str):
+                blocks.append({"type": "text", "text": part})
+                continue
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                blocks.append(part)
+                continue
+
+            image_url = part.get("image_url")
+            url = (
+                image_url.get("url", "")
+                if isinstance(image_url, dict)
+                else str(image_url or "")
+            )
+            if url.startswith("data:") and ";base64," in url:
+                header, data = url.split(",", 1)
+                media_type = header[len("data:") :].split(";", 1)[0]
+                blocks.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data,
+                        },
+                    }
+                )
+            else:
+                blocks.append(
+                    {"type": "image", "source": {"type": "url", "url": url}}
+                )
+        return blocks
 
     @staticmethod
     def _extract_usage(usage_obj: Any) -> Dict[str, Any]:
